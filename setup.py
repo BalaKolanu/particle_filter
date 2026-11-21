@@ -25,7 +25,9 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            'particle_filter = particle_filter.particle_filter:main'
+            'particle_filter = particle_filter.particle_filter:main',
+            'gap_follow = particle_filter.gap_follow:main',
+            'pure_pursuit = particle_filter.pure_pursuit:main'
         ],
     },
 )

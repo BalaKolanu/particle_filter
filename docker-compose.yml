@@ -1,0 +1,20 @@
+services:
+  novnc:
+    image: theasp/novnc:latest
+    environment:
+      - DISPLAY_WIDTH=1600
+      - DISPLAY_HEIGHT=900
+      - RUN_XTERM=no
+    ports:
+      - "8080:8080"
+  sim:
+    image: pf_sim
+    container_name: pf_sim
+    depends_on:
+      - novnc
+    environment:
+      - DISPLAY=novnc:0.0
+    stdin_open: true
+    tty: true
+    command: bash
+

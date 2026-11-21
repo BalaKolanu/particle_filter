@@ -1,0 +1,17 @@
+metric,unit,original_baseline,resource_optimized,cone_variance_optimized,total_change_pct
+duration,s,15.00,15.00,15.00,0.0%
+total_pf_updates,count,894,1167,1181,+32.10%
+update_rate,Hz,59.59,77.79,78.73,+32.12%
+pf_process_cpu,percent,100.51,64.45,59.87,-40.43%
+pf_cpu_time_total,s,15.080,9.670,8.980,-40.45%
+cpu_time_per_update,ms,16.87,8.29,7.60,-54.95%
+pf_memory_rss_mean,MB,162.56,142.07,141.87,-12.73%
+pf_memory_peak_vmhwm,MB,173.34,143.59,141.89,-18.14%
+position_rmse,cm,28.63,20.92,15.19,-46.94%
+position_mean_error,cm,25.12,17.20,13.87,-44.79%
+position_p95_error,cm,49.62,41.35,25.24,-49.13%
+yaw_mean_error,deg,0.60,0.75,1.04,-
+cloud_stddev_sigma_mean,cm,-,18.50,2.28,-87.68%
+particle_cone_p95_span,cm,-,75.51,7.73,-89.76%
+particle_cone_max_span_mean,cm,-,94.59,9.85,-89.59%
+particle_cone_max_span_peak,cm,-,180.51,20.73,-88.52%

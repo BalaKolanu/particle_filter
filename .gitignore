@@ -136,3 +136,9 @@ dmypy.json
 
 # Cython debug symbols
 cython_debug/
+
+# Local IDE settings and recorded rosbag data
+.vscode/
+fast/
+slow/
+*.db3

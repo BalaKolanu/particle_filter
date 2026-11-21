@@ -1,0 +1,29 @@
+# Adds the F1TENTH simulator (f1tenth_gym + f1tenth_gym_ros) on top of the particle_filter image
+FROM particle_filter
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ros-humble-ackermann-msgs ros-humble-xacro \
+    ros-humble-joint-state-publisher ros-humble-robot-state-publisher \
+    ros-humble-tf2-ros python3-tk \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone https://github.com/f1tenth/f1tenth_gym /opt/f1tenth_gym \
+    && cd /opt/f1tenth_gym && pip3 install --no-cache-dir -e . "numpy<2"
+
+RUN mkdir -p /sim_ws/src \
+    && git clone https://github.com/f1tenth/f1tenth_gym_ros /sim_ws/src/f1tenth_gym_ros
+
+WORKDIR /sim_ws
+
+# Use the same Silverstone map as the particle filter; disable keyboard teleop (needs a raw tty)
+RUN sed -i \
+    -e "s#map_path: .*#map_path: '/ws/src/particle_filter/maps/Silverstone_map'#" \
+    -e "s#kb_teleop: .*#kb_teleop: False#" \
+    /sim_ws/src/f1tenth_gym_ros/config/sim.yaml
+RUN source /opt/ros/humble/setup.bash \
+    && rosdep update || true
+RUN source /opt/ros/humble/setup.bash \
+    && colcon build --symlink-install
+
+RUN echo "source /sim_ws/install/setup.bash" >> /root/.bashrc
+

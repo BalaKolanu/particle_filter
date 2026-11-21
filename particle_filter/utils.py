@@ -1,10 +1,9 @@
+import math
 import numpy as np
 
 from std_msgs.msg import Header
 from visualization_msgs.msg import Marker
 from geometry_msgs.msg import Point, Pose, PoseStamped, PoseArray, Quaternion, PolygonStamped, Polygon, Point32, PoseWithCovarianceStamped, PointStamped
-import tf_transformations
-# import tf2_ros
 import time
 
 class CircularArray(object):
@@ -51,21 +50,19 @@ class Timer:
 
 def angle_to_quaternion(angle):
     """Convert an angle in radians into a quaternion _message_."""
-    q = tf_transformations.quaternion_from_euler(0, 0, angle)
+    half = 0.5 * float(angle)
     q_out = Quaternion()
-    q_out.x = q[0]
-    q_out.y = q[1]
-    q_out.z = q[2]
-    q_out.w = q[3]
+    q_out.x = 0.0
+    q_out.y = 0.0
+    q_out.z = math.sin(half)
+    q_out.w = math.cos(half)
     return q_out
 
 def quaternion_to_angle(q):
     """Convert a quaternion _message_ into an angle in radians.
     The angle represents the yaw.
     This is not just the z component of the quaternion."""
-    x, y, z, w = q.x, q.y, q.z, q.w
-    roll, pitch, yaw = tf_transformations.euler_from_quaternion((x, y, z, w))
-    return yaw
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
 
 def rotation_matrix(theta):
     ''' Creates a rotation matrix for the given angle in radians '''

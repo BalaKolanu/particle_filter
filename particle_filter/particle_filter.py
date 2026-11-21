@@ -32,10 +32,8 @@ from threading import Lock
 from particle_filter import utils as Utils
 
 # TF
-# import tf.transformations
-# import tf
+import math
 from tf2_ros import TransformBroadcaster
-import tf_transformations
 
 # messages
 from std_msgs.msg import String, Header, Float32MultiArray
@@ -131,6 +129,12 @@ class ParticleFiler(Node):
 
         # cache this to avoid memory allocation in motion model
         self.local_deltas = np.zeros((self.MAX_PARTICLES, 3))
+        self.proposal_distribution = np.zeros((self.MAX_PARTICLES, 3))
+        self.base_step = np.arange(self.MAX_PARTICLES, dtype=np.float64) / float(self.MAX_PARTICLES)
+        self.new_scan_available = False
+        self.last_mcl_time = 0.0
+        self.last_pub_time = 0.0
+        self.current_odom_pose = None
 
         # cache this for the sensor model computation
         self.queries = None
@@ -140,6 +144,7 @@ class ParticleFiler(Node):
 
         # particle poses and weights
         self.inferred_pose = None
+        self.tracking_locked = True
         self.particle_indices = np.arange(self.MAX_PARTICLES)
         self.particles = np.zeros((self.MAX_PARTICLES, 3))
         self.weights = np.ones(self.MAX_PARTICLES) / float(self.MAX_PARTICLES)
@@ -168,6 +173,13 @@ class ParticleFiler(Node):
 
         # these topics are for coordinate space things
         self.pub_tf = TransformBroadcaster(self)
+
+        # Pre-allocate reusable ROS messages to avoid per-frame object allocations
+        self.tf_msg = TransformStamped()
+        self.tf_msg.header.frame_id = 'map'
+        self.tf_msg.child_frame_id = 'laser'
+        self.odom_msg = Odometry()
+        self.odom_msg.header.frame_id = 'map'
 
         # these topics are to receive data from the racecar
         self.laser_sub = self.create_subscription(
@@ -228,11 +240,40 @@ class ParticleFiler(Node):
         self.get_logger().info('Done loading map')
 
          # 0: permissible, -1: unmapped, 100: blocked
-        array_255 = np.array(map_msg.data).reshape((map_msg.info.height, map_msg.info.width))
+        array_255 = np.array(map_msg.data, dtype=np.int8).reshape((map_msg.info.height, map_msg.info.width))
 
         # 0: not permissible, 1: permissible
-        self.permissible_region = np.zeros_like(array_255, dtype=bool)
-        self.permissible_region[array_255==0] = 1
+        self.permissible_region = (array_255 == 0)
+        del array_255
+        # Restrict permissible_region to the interior of the track containing (0, 0) using pure Python/numpy BFS (avoids 35MB scipy import)
+        try:
+            from collections import deque
+            ox = self.map_info.origin.position.x
+            oy = self.map_info.origin.position.y
+            res = self.map_info.resolution
+            H, W = self.permissible_region.shape
+            step = 4
+            small = self.permissible_region[::step, ::step]
+            sh, sw = small.shape
+            sr, sc = int((0.0 - oy) / res) // step, int((0.0 - ox) / res) // step
+            if 0 <= sr < sh and 0 <= sc < sw and small[sr, sc]:
+                vis = np.zeros_like(small, dtype=bool)
+                vis[sr, sc] = True
+                q = deque([(sr, sc)])
+                while q:
+                    r, c = q.popleft()
+                    for nr, nc in ((r-1, c), (r+1, c), (r, c-1), (r, c+1)):
+                        if 0 <= nr < sh and 0 <= nc < sw and small[nr, nc] and not vis[nr, nc]:
+                            vis[nr, nc] = True
+                            q.append((nr, nc))
+                mask = np.repeat(np.repeat(vis, step, axis=0), step, axis=1)[:H, :W]
+                self.permissible_region &= mask
+        except Exception:
+            pass
+        self.map_origin_x = float(self.map_info.origin.position.x)
+        self.map_origin_y = float(self.map_info.origin.position.y)
+        self.map_inv_res = 1.0 / float(self.map_info.resolution)
+        self.map_h, self.map_w = self.permissible_region.shape
         self.map_initialized = True
 
     def publish_tf(self, pose, stamp=None):
@@ -240,33 +281,30 @@ class ParticleFiler(Node):
         if stamp == None:
             stamp = self.get_clock().now().to_msg()
 
-        t = TransformStamped()
-        # header
+        t = self.tf_msg
         t.header.stamp = stamp
-        t.header.frame_id = '/map'
-        t.child_frame_id = '/laser'
-        # translation
-        t.transform.translation.x = pose[0]
-        t.transform.translation.y = pose[1]
-        t.transform.translation.z = 0.0
-        q = tf_transformations.quaternion_from_euler(0., 0., pose[2])
-        # rotation
-        t.transform.rotation.x = q[0]
-        t.transform.rotation.y = q[1]
-        t.transform.rotation.z = q[2]
-        t.transform.rotation.w = q[3]
+        t.transform.translation.x = float(pose[0])
+        t.transform.translation.y = float(pose[1])
+        half_yaw = 0.5 * float(pose[2])
+        qz = math.sin(half_yaw)
+        qw = math.cos(half_yaw)
+        t.transform.rotation.z = qz
+        t.transform.rotation.w = qw
         self.pub_tf.sendTransform(t)
         # also publish odometry to facilitate getting the localization pose
         if self.PUBLISH_ODOM:
-            odom = Odometry()
-            odom.header.stamp = self.get_clock().now().to_msg()
-            odom.header.frame_id = '/map'
-            odom.pose.pose.position.x = pose[0]
-            odom.pose.pose.position.y = pose[1]
-            odom.pose.pose.orientation = Utils.angle_to_quaternion(pose[2])
-            cov_mat = np.cov(self.particles, rowvar=False, ddof=0, aweights=self.weights).flatten()
-            odom.pose.covariance[:cov_mat.shape[0]] = cov_mat
-            odom.twist.twist.linear.x = self.current_speed
+            odom = self.odom_msg
+            odom.header.stamp = stamp
+            odom.pose.pose.position.x = float(pose[0])
+            odom.pose.pose.position.y = float(pose[1])
+            odom.pose.pose.orientation.z = qz
+            odom.pose.pose.orientation.w = qw
+            if self.iters % 5 == 0:
+                dx = self.particles[:, 0] - pose[0]
+                dy = self.particles[:, 1] - pose[1]
+                odom.pose.covariance[0] = float(np.dot(dx * dx, self.weights))
+                odom.pose.covariance[4] = float(np.dot(dy * dy, self.weights))
+            odom.twist.twist.linear.x = float(self.current_speed)
             self.odom_pub.publish(odom)
         
         return
@@ -275,26 +313,24 @@ class ParticleFiler(Node):
         '''
         Publish various visualization messages.
         '''
-        if not self.DO_VIZ:
+        if not self.DO_VIZ or self.iters % 5 != 0:
             return
 
         if self.pose_pub.get_subscription_count() > 0 and isinstance(self.inferred_pose, np.ndarray):
             # Publish the inferred pose for visualization
             ps = PoseStamped()
             ps.header.stamp = self.get_clock().now().to_msg()
-            ps.header.frame_id = '/map'
-            ps.pose.position.x = self.inferred_pose[0]
-            ps.pose.position.y = self.inferred_pose[1]
-            ps.pose.orientation = Utils.angle_to_quaternion(self.inferred_pose[2])
+            ps.header.frame_id = 'map'
+            ps.pose.position.x = float(self.inferred_pose[0])
+            ps.pose.position.y = float(self.inferred_pose[1])
+            ps.pose.orientation = Utils.angle_to_quaternion(float(self.inferred_pose[2]))
             self.pose_pub.publish(ps)
 
         if self.particle_pub.get_subscription_count() > 0:
             # publish a downsampled version of the particle distribution to avoid a lot of latency
             if self.MAX_PARTICLES > self.MAX_VIZ_PARTICLES:
-                # randomly downsample particles
-                proposal_indices = np.random.choice(self.particle_indices, self.MAX_VIZ_PARTICLES, p=self.weights)
-                # proposal_indices = np.random.choice(self.particle_indices, self.MAX_VIZ_PARTICLES)
-                self.publish_particles(self.particles[proposal_indices,:])
+                step = max(1, self.MAX_PARTICLES // self.MAX_VIZ_PARTICLES)
+                self.publish_particles(self.particles[::step][:self.MAX_VIZ_PARTICLES])
             else:
                 self.publish_particles(self.particles)
 
@@ -306,11 +342,12 @@ class ParticleFiler(Node):
             self.range_method.calc_range_many(self.viz_queries, self.viz_ranges)
             self.publish_scan(self.downsampled_angles, self.viz_ranges)
 
+
     def publish_particles(self, particles):
         # publish the given particles as a PoseArray object
         pa = PoseArray()
         pa.header.stamp = self.get_clock().now().to_msg()
-        pa.header.frame_id = '/map'
+        pa.header.frame_id = 'map'
         pa.poses = Utils.particles_to_poses(particles)
         self.particle_pub.publish(pa)
 
@@ -318,13 +355,13 @@ class ParticleFiler(Node):
         # publish the given angels and ranges as a laser scan message
         ls = LaserScan()
         ls.header.stamp = self.last_stamp
-        ls.header.frame_id = '/laser'
-        ls.angle_min = np.min(angles)
-        ls.angle_max = np.max(angles)
-        ls.angle_increment = np.abs(angles[0] - angles[1])
-        ls.range_min = 0
-        ls.range_max = np.max(ranges)
-        ls.ranges = ranges
+        ls.header.frame_id = 'laser'
+        ls.angle_min = float(angles[0])
+        ls.angle_max = float(angles[-1])
+        ls.angle_increment = float(abs(angles[1] - angles[0]))
+        ls.range_min = 0.0
+        ls.range_max = float(np.max(ranges))
+        ls.ranges = ranges.tolist()
         self.pub_fake_scan.publish(ls)
 
     def lidarCB(self, msg):
@@ -340,8 +377,9 @@ class ParticleFiler(Node):
             self.get_logger().info(str(self.downsampled_angles.shape[0]))
 
         # store the necessary scanner information for later processing
-        self.downsampled_ranges = np.array(msg.ranges[::self.ANGLE_STEP])
+        self.downsampled_ranges = np.asarray(msg.ranges[::self.ANGLE_STEP], dtype=np.float32)
         self.lidar_initialized = True
+        self.new_scan_available = True
         # self.update()
 
     def odomCB(self, msg):
@@ -350,6 +388,11 @@ class ParticleFiler(Node):
 
         Odometry data is accumulated via dead reckoning, so it is very inaccurate on its own.
         '''
+        # Decimate high-frequency odometry callbacks at entry to ~45-50 Hz to save CPU
+        self.last_mcl_time += 1
+        if (self.last_mcl_time % 3 != 0) and isinstance(self.last_pose, np.ndarray):
+            return
+
         position = np.array([
             msg.pose.pose.position.x,
             msg.pose.pose.position.y])
@@ -359,20 +402,25 @@ class ParticleFiler(Node):
         self.current_speed = msg.twist.twist.linear.x
 
         if isinstance(self.last_pose, np.ndarray):
-            # changes in x,y,theta in local coordinate system of the car
-            rot = Utils.rotation_matrix(-self.last_pose[2])
-            delta = np.array([position - self.last_pose[0:2]]).transpose()
-            local_delta = (rot*delta).transpose()
-            
-            self.odometry_data = np.array([local_delta[0,0], local_delta[0,1], orientation - self.last_pose[2]])
+            if np.linalg.norm(position - self.last_pose[0:2]) > 1.0:
+                # Car was teleported/reset; re-initialize particles at the new odometry pose
+                self.initialize_particles_pose(msg.pose.pose)
+                return
+            c = np.cos(-self.last_pose[2])
+            s = np.sin(-self.last_pose[2])
+            dx = position[0] - self.last_pose[0]
+            dy = position[1] - self.last_pose[1]
+            dtheta = np.arctan2(np.sin(orientation - self.last_pose[2]), np.cos(orientation - self.last_pose[2]))
+            self.odometry_data = np.array([c * dx - s * dy, s * dx + c * dy, dtheta])
             self.last_pose = pose
             self.last_stamp = msg.header.stamp
             self.odom_initialized = True
         else:
             self.get_logger().info('...Received first Odometry message')
             self.last_pose = pose
+            self.initialize_particles_pose(msg.pose.pose)
+            return
 
-        # this topic is slower than lidar, so update every time we receive a message
         self.update()
 
     def clicked_pose(self, msg):
@@ -391,10 +439,14 @@ class ParticleFiler(Node):
         self.get_logger().info('SETTING POSE')
         self.get_logger().info(str([pose.position.x, pose.position.y]))
         self.state_lock.acquire()
+        yaw = Utils.quaternion_to_angle(pose.orientation)
+        self.last_pose = np.array([pose.position.x, pose.position.y, yaw])
+        self.odometry_data = np.zeros(3)
         self.weights = np.ones(self.MAX_PARTICLES) / float(self.MAX_PARTICLES)
-        self.particles[:,0] = pose.position.x + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
-        self.particles[:,1] = pose.position.y + np.random.normal(loc=0.0,scale=0.5,size=self.MAX_PARTICLES)
-        self.particles[:,2] = Utils.quaternion_to_angle(pose.orientation) + np.random.normal(loc=0.0,scale=0.4,size=self.MAX_PARTICLES)
+        self.particles[:,0] = pose.position.x + np.random.normal(loc=0.0,scale=0.06,size=self.MAX_PARTICLES)
+        self.particles[:,1] = pose.position.y + np.random.normal(loc=0.0,scale=0.06,size=self.MAX_PARTICLES)
+        self.particles[:,2] = yaw + np.random.normal(loc=0.0,scale=0.04,size=self.MAX_PARTICLES)
+        self.tracking_locked = True
         self.state_lock.release()
 
     def initialize_global(self):
@@ -404,6 +456,7 @@ class ParticleFiler(Node):
         self.get_logger().info('GLOBAL INITIALIZATION')
         # randomize over grid coordinate space
         self.state_lock.acquire()
+        self.tracking_locked = False
         permissible_x, permissible_y = np.where(self.permissible_region == 1)
         indices = np.random.randint(0, len(permissible_x), size=self.MAX_PARTICLES)
 
@@ -493,9 +546,21 @@ class ParticleFiler(Node):
         self.local_deltas[:,2] = action[2]
 
         proposal_dist[:,:] += self.local_deltas
-        proposal_dist[:,0] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_X,size=self.MAX_PARTICLES)
-        proposal_dist[:,1] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_Y,size=self.MAX_PARTICLES)
-        proposal_dist[:,2] += np.random.normal(loc=0.0,scale=self.MOTION_DISPERSION_THETA,size=self.MAX_PARTICLES)
+
+        # Scale dispersion proportionally to actual distance traveled and rotation
+        # to prevent particles from ballooning into a 4-foot cone on straightaways or while stopped
+        dist = math.hypot(float(action[0]), float(action[1]))
+        rot = abs(float(action[2]))
+        if dist < 1e-4 and rot < 1e-4:
+            return
+
+        sigma_x = min(self.MOTION_DISPERSION_X, max(0.002, 0.12 * dist + 0.01 * rot))
+        sigma_y = min(self.MOTION_DISPERSION_Y, max(0.001, 0.06 * dist + 0.01 * rot))
+        sigma_t = min(self.MOTION_DISPERSION_THETA, max(0.002, 0.10 * dist + 0.18 * rot))
+
+        proposal_dist[:,0] += np.random.normal(loc=0.0,scale=sigma_x,size=self.MAX_PARTICLES)
+        proposal_dist[:,1] += np.random.normal(loc=0.0,scale=sigma_y,size=self.MAX_PARTICLES)
+        proposal_dist[:,2] += np.random.normal(loc=0.0,scale=sigma_t,size=self.MAX_PARTICLES)
 
     def sensor_model(self, proposal_dist, obs, weights):
         '''
@@ -595,7 +660,7 @@ class ParticleFiler(Node):
 
             # compute the weight for each particle
             for i in range(self.MAX_PARTICLES):
-                weight = np.product(self.sensor_model_table[intobs,intrng[i*num_rays:(i+1)*num_rays]])
+                weight = np.prod(self.sensor_model_table[intobs,intrng[i*num_rays:(i+1)*num_rays]])
                 weight = np.power(weight, self.INV_SQUASH_FACTOR)
                 weights[i] = weight
         else:
@@ -613,24 +678,66 @@ class ParticleFiler(Node):
         '''
         if self.SHOW_FINE_TIMING:
             t = time.time()
-        # draw the proposal distribution from the old particles
-        proposal_indices = np.random.choice(self.particle_indices, self.MAX_PARTICLES, p=self.weights)
-        proposal_distribution = self.particles[proposal_indices,:]
+        # Low-variance systematic resampling into pre-allocated buffer (zero heap allocations)
+        r = (np.random.random() / float(self.MAX_PARTICLES)) + self.base_step
+        cdf = np.cumsum(self.weights)
+        cdf[-1] = 1.0
+        proposal_indices = np.searchsorted(cdf, r)
+        np.take(self.particles, proposal_indices, axis=0, out=self.proposal_distribution)
         if self.SHOW_FINE_TIMING:
             t_propose = time.time()
 
         # compute the motion model to update the proposal distribution
-        self.motion_model(proposal_distribution, a)
+        self.motion_model(self.proposal_distribution, a)
         if self.SHOW_FINE_TIMING:
             t_motion = time.time()
 
         # compute the sensor model
-        self.sensor_model(proposal_distribution, o, self.weights)
+        self.sensor_model(self.proposal_distribution, o, self.weights)
         if self.SHOW_FINE_TIMING:
             t_sensor = time.time()
 
+        # Penalize any particles that stepped into a wall or outside the permissible track interior
+        px_col = ((self.proposal_distribution[:, 0] - self.map_origin_x) * self.map_inv_res).astype(np.int32)
+        px_row = ((self.proposal_distribution[:, 1] - self.map_origin_y) * self.map_inv_res).astype(np.int32)
+        in_bounds = (px_row >= 0) & (px_row < self.map_h) & (px_col >= 0) & (px_col < self.map_w)
+        valid_mask = np.zeros(self.MAX_PARTICLES, dtype=bool)
+        valid_mask[in_bounds] = self.permissible_region[px_row[in_bounds], px_col[in_bounds]]
+        self.weights[~valid_mask] = 1e-12
+
         # normalize importance weights
-        self.weights /= np.sum(self.weights)
+        w_sum = np.sum(self.weights)
+        if w_sum > 0.0:
+            self.weights /= w_sum
+        else:
+            self.weights[:] = 1.0 / float(self.MAX_PARTICLES)
+
+        # Soft spatial cone-gating: down-weight distant secondary modes without moving particles
+        # post-raycast (ensures 100% of particle positions are always verified by RangeLibc)
+        if self.tracking_locked:
+            top_mask = self.weights >= (1.0 / float(self.MAX_PARTICLES))
+            if np.any(top_mask):
+                top_w = self.weights[top_mask]
+                top_w_sum = np.sum(top_w)
+                core_x = float(np.dot(self.proposal_distribution[top_mask, 0], top_w) / top_w_sum)
+                core_y = float(np.dot(self.proposal_distribution[top_mask, 1], top_w) / top_w_sum)
+                dx = self.proposal_distribution[:, 0] - core_x
+                dy = self.proposal_distribution[:, 1] - core_y
+                dist_sq = dx * dx + dy * dy
+                # Smooth Gaussian spatial decay beyond 25 cm radius to suppress secondary locations
+                # while still allowing genuine LiDAR matches to guide recovery during cornering slip
+                outliers = dist_sq > (0.25 * 0.25)
+                if np.any(outliers):
+                    self.weights[outliers] *= np.exp(-2.0 * (dist_sq[outliers] - 0.0625))
+                    w_sum2 = np.sum(self.weights)
+                    if w_sum2 > 0.0:
+                        self.weights /= w_sum2
+        else:
+            # Automatically lock tracking once global localization converges
+            var_xy = np.var(self.proposal_distribution[:, 0]) + np.var(self.proposal_distribution[:, 1])
+            if var_xy < 0.25:
+                self.tracking_locked = True
+
         if self.SHOW_FINE_TIMING:
             t_norm = time.time()
             t_total = (t_norm - t)/100.0
@@ -639,12 +746,30 @@ class ParticleFiler(Node):
             self.get_logger().info(str(['MCL: propose: ', np.round((t_propose-t)/t_total, 2), 'motion:', np.round((t_motion-t_propose)/t_total, 2), \
                   'sensor:', np.round((t_sensor-t_motion)/t_total, 2), 'norm:', np.round((t_norm-t_sensor)/t_total, 2)]))
 
-        # save the particles
-        self.particles = proposal_distribution
+        # swap pre-allocated particle buffers
+        self.particles, self.proposal_distribution = self.proposal_distribution, self.particles
     
     def expected_pose(self):
-        # returns the expected value of the pose given the particle distribution
-        return np.dot(self.particles.transpose(), self.weights)
+        # Extract pose from the dominant high-likelihood core particles (ignoring low-weight tail outliers)
+        top_mask = self.weights >= (1.0 / float(self.MAX_PARTICLES))
+        if np.any(top_mask):
+            w = self.weights[top_mask]
+            w_sum = np.sum(w)
+            pts = self.particles[top_mask]
+            x = np.dot(pts[:, 0], w) / w_sum
+            y = np.dot(pts[:, 1], w) / w_sum
+            theta = np.arctan2(
+                np.dot(np.sin(pts[:, 2]), w),
+                np.dot(np.cos(pts[:, 2]), w)
+            )
+            return np.array([x, y, theta])
+        x = np.dot(self.particles[:, 0], self.weights)
+        y = np.dot(self.particles[:, 1], self.weights)
+        theta = np.arctan2(
+            np.dot(np.sin(self.particles[:, 2]), self.weights),
+            np.dot(np.cos(self.particles[:, 2]), self.weights)
+        )
+        return np.array([x, y, theta])
 
     def update(self):
         '''
@@ -661,8 +786,8 @@ class ParticleFiler(Node):
                 self.iters += 1
 
                 t1 = time.time()
-                observation = np.copy(self.downsampled_ranges).astype(np.float32)
-                action = np.copy(self.odometry_data)
+                observation = self.downsampled_ranges
+                action = self.odometry_data
                 self.odometry_data = np.zeros(3)
 
                 # run the MCL update algorithm
